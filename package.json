@@ -5,12 +5,18 @@
   "main": "src/index.js",
   "scripts": {
     "start": "node src/index.js",
-    "backtest": "node src/backtest.js"
+    "start:paper": "TRADING_MODE=paper node src/index.js",
+    "start:live": "TRADING_MODE=live node src/index.js",
+    "backtest": "node src/backtest.js",
+    "gui": "xdg-open dashboard.html || open dashboard.html || python3 -m http.server 3000",
+    "balance": "node src/balance.js",
+    "test:trade": "node src/test-trade.js",
+    "test:sell": "node src/test-sell.js"
   },
   "dependencies": {
     "dotenv": "^16.x.x",
     "ethers": "^6.x.x",
+    "node-telegram-bot-api": "^2.1.0",
     "technicalindicators": "^3.1.0"
   }
-  
 }

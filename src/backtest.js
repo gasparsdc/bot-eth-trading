@@ -1,47 +1,80 @@
 import { calculateIndicators } from "./indicators.js";
 
-const FEE_RATE = 0.003; 
-const TRAILING_STOP_PCT = 0.06; // On vend si le prix chute de 6% par rapport à son sommet
+const FEE_RATE = 0.003; // 0.3% frais standard
+const TRAILING_STOP_PCT = 0.06; // 6% Trailing Stop
+const STOP_LOSS_PCT = 0.03; // 3% Hard Stop-Loss
 
-async function fetchHistoricalPrices() {
-    console.log("📥 Téléchargement de l'historique ETH (1000 dernières heures)...");
-    const response = await fetch("https://api.binance.com/api/v3/klines?symbol=ETHUSDT&interval=1h&limit=1000");
+async function fetchHistoricalPrices(interval, limit) {
+    console.log(`📥 Téléchargement de l'historique ETH (${limit} bougies de ${interval})...`);
+    const response = await fetch(`https://api.binance.com/api/v3/klines?symbol=ETHUSDT&interval=${interval}&limit=${limit}`);
+    if (!response.ok) {
+        throw new Error(`Erreur HTTP Binance: ${response.status} ${response.statusText}`);
+    }
     const data = await response.json();
-    return data.map(candle => parseFloat(candle[4]));
+    return data.map(candle => parseFloat(candle[4])); // Close prices
 }
 
 async function runBacktest() {
-    const prices = await fetchHistoricalPrices();
+    const args = process.argv.slice(2);
+    const interval = args[0] || '1h';
+    const limit = args[1] || '1000';
+
+    let prices;
+    try {
+        prices = await fetchHistoricalPrices(interval, limit);
+    } catch (e) {
+        console.error("❌ Impossible de télécharger les prix Binance :", e.message);
+        return;
+    }
+
+    if (prices.length < 200) {
+        console.error("❌ Pas assez de données pour le calcul des indicateurs (minimum 200 requis).");
+        return;
+    }
     
     let usdcBalance = 1000;
     let ethBalance = 0;
     let positionOpen = false;
     let entryPrice = 0;
-    
-    // NOUVEAU : Variable pour suivre le plus haut prix atteint pendant un trade
     let highestPriceSinceEntry = 0; 
     
     let winningTrades = 0;
     let losingTrades = 0;
     let totalFeesPaid = 0;
+    let grossProfit = 0;
+    let grossLoss = 0;
+
+    let peakPortfolioValue = 1000;
+    let maxDrawdownPct = 0;
     
     const priceHistoryQueue = [];
-    console.log("⏱️ Simulation (EMA 200 + Trailing Stop) en cours...\n");
+    console.log(`⏱️ Simulation V4 (EMA 20/50/200 + RSI + Stop-Loss 3% + Trailing Stop 6%) en cours...\n`);
 
     for (let i = 0; i < prices.length; i++) {
         const currentPrice = prices[i];
         priceHistoryQueue.push(currentPrice);
 
-        // NOUVEAU : On augmente la mémoire à 250 pour laisser la place à l'EMA 200
         if (priceHistoryQueue.length > 250) priceHistoryQueue.shift();
+
+        // Calcul de la valeur totale actuelle pour le Drawdown
+        const currentTotalVal = positionOpen ? (ethBalance * currentPrice) : usdcBalance;
+        if (currentTotalVal > peakPortfolioValue) {
+            peakPortfolioValue = currentTotalVal;
+        } else {
+            const currentDrawdown = ((peakPortfolioValue - currentTotalVal) / peakPortfolioValue) * 100;
+            if (currentDrawdown > maxDrawdownPct) {
+                maxDrawdownPct = currentDrawdown;
+            }
+        }
 
         const indicators = calculateIndicators(priceHistoryQueue);
 
         if (indicators) {
-            // 1. Condition d'ACHAT (Filtre Macro ajouté)
-            const isUptrend = currentPrice > indicators.emaMacro; // Le prix doit être au-dessus de l'EMA 200
+            const isUptrend = currentPrice > indicators.emaMacro; 
+            const rsiOk = indicators.rsi < 70;
             
-            if (indicators.emaShort > indicators.emaLong && isUptrend && !positionOpen) {
+            // 1. ACHAT
+            if (indicators.emaShort > indicators.emaLong && isUptrend && rsiOk && !positionOpen) {
                 const fee = usdcBalance * FEE_RATE;
                 totalFeesPaid += fee;
                 
@@ -49,41 +82,47 @@ async function runBacktest() {
                 usdcBalance = 0;
                 positionOpen = true;
                 entryPrice = currentPrice;
-                highestPriceSinceEntry = currentPrice; // Initialisation du sommet
+                highestPriceSinceEntry = currentPrice; 
             } 
             
-            // 2. Conditions de VENTE (Trailing Stop)
+            // 2. VENTE
             else if (positionOpen) {
-                // Mise à jour du sommet si le prix actuel est plus haut
                 if (currentPrice > highestPriceSinceEntry) {
                     highestPriceSinceEntry = currentPrice;
                 }
 
-                // Calcul du seuil de vente dynamique
+                const hardStopLossPrice = entryPrice * (1 - STOP_LOSS_PCT);
                 const trailingStopPrice = highestPriceSinceEntry * (1 - TRAILING_STOP_PCT);
                 const isEmaCrossDown = indicators.emaShort < indicators.emaLong;
 
-                // On vend si on touche le Trailing Stop OU si la tendance s'inverse brutalement
-                if (currentPrice <= trailingStopPrice || isEmaCrossDown) {
+                const isHardStop = currentPrice <= hardStopLossPrice;
+                const isTrailingStop = currentPrice <= trailingStopPrice;
+
+                if (isHardStop || isTrailingStop || isEmaCrossDown) {
                     const grossUsdc = ethBalance * currentPrice;
                     const fee = grossUsdc * FEE_RATE;
                     totalFeesPaid += fee;
                     
-                    usdcBalance = grossUsdc - fee;
-                    ethBalance = 0;
-                    positionOpen = false;
-                    
-                    if (currentPrice > entryPrice) {
+                    const netUsdc = grossUsdc - fee;
+                    const tradeProfit = netUsdc - (entryPrice * ethBalance);
+
+                    if (tradeProfit > 0) {
                         winningTrades++;
+                        grossProfit += tradeProfit;
                     } else {
                         losingTrades++;
+                        grossLoss += Math.abs(tradeProfit);
                     }
+
+                    usdcBalance = netUsdc;
+                    ethBalance = 0;
+                    positionOpen = false;
                 }
             }
         }
     }
 
-    // --- RÉSULTATS ---
+    // Clôture automatique si position encore ouverte à la fin
     let finalBalance = usdcBalance;
     if (positionOpen) {
         const grossUsdc = ethBalance * prices[prices.length - 1];
@@ -93,14 +132,36 @@ async function runBacktest() {
     }
 
     const totalTrades = winningTrades + losingTrades;
-    const winRate = totalTrades > 0 ? ((winningTrades / totalTrades) * 100).toFixed(2) : 0;
+    const winRate = totalTrades > 0 ? ((winningTrades / totalTrades) * 100).toFixed(2) : "0.00";
     const finalPnL = finalBalance - 1000;
+    const finalPnLPct = ((finalPnL / 1000) * 100).toFixed(2);
 
-    console.log("📊 --- RÉSULTATS DU BACKTEST V2 ---");
-    console.log(`Capital final     : $${finalBalance.toFixed(2)} (${finalPnL > 0 ? '+' : ''}${(finalPnL / 10).toFixed(2)}%)`);
-    console.log(`Frais payés total : $${totalFeesPaid.toFixed(2)} 💸`);
-    console.log(`Total des trades  : ${totalTrades}`);
-    console.log(`Taux de réussite  : ${winRate}% (${winningTrades} 🟩 | ${losingTrades} 🟥)`);
+    // Benchmark Buy & Hold
+    const firstPrice = prices[0];
+    const lastPrice = prices[prices.length - 1];
+    const buyAndHoldReturnPct = (((lastPrice - firstPrice) / firstPrice) * 100).toFixed(2);
+    const buyAndHoldFinal = (1000 * (lastPrice / firstPrice)).toFixed(2);
+
+    // Profit Factor (Gains bruts / Pertes brutes)
+    const profitFactor = grossLoss > 0 ? (grossProfit / grossLoss).toFixed(2) : (grossProfit > 0 ? "∞" : "0.00");
+
+    console.log("==================================================");
+    console.log("📊           RAPPORT DE BACKTESTING V4            ");
+    console.log("==================================================");
+    console.log(`⚙️  Paramètres         : ${limit} bougies (${interval})`);
+    console.log(`💰  Capital Initial    : $1,000.00`);
+    console.log(`🏁  Capital Final      : $${finalBalance.toFixed(2)} (${finalPnL >= 0 ? '+' : ''}${finalPnLPct}%)`);
+    console.log(`📈  Benchmark Hold ETH : $${buyAndHoldFinal} (${buyAndHoldReturnPct >= 0 ? '+' : ''}${buyAndHoldReturnPct}%)`);
+    console.log(`⚖️  Surperformance    : ${Number(finalPnLPct) >= Number(buyAndHoldReturnPct) ? '🏆 BOT GAGNE' : '📉 HOLD GAGNE'} (${(Number(finalPnLPct) - Number(buyAndHoldReturnPct)).toFixed(2)}% vs Buy&Hold)`);
+    console.log("--------------------------------------------------");
+    console.log(`🎯  Total des Trades   : ${totalTrades}`);
+    console.log(`🟩  Trades Gagnants    : ${winningTrades}`);
+    console.log(`🟥  Trades Perdants    : ${losingTrades}`);
+    console.log(`🎲  Taux de Réussite   : ${winRate}%`);
+    console.log(`💎  Profit Factor      : ${profitFactor}`);
+    console.log(`🔻  Max Drawdown (MDD) : -${maxDrawdownPct.toFixed(2)}%`);
+    console.log(`💸  Frais de Réseau    : $${totalFeesPaid.toFixed(2)}`);
+    console.log("==================================================");
 }
 
 runBacktest();

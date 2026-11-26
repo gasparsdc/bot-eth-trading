@@ -13,3 +13,13 @@ yarn-error.log*
 # Fichiers générés par l'OS
 .DS_Store
 Thumbs.db
+
+# Python & Machine Learning
+python_ml_server/venv/
+python_ml_server/__pycache__/
+*.pyc
+*.pkl
+*.joblib
+
+# Historique local de trading
+history.csv

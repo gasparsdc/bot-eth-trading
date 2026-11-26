@@ -1,49 +1,73 @@
 import { ethers } from "ethers";
 import { wallet } from "./provider.js";
+import { config } from "./config.js";
 
-// Adresses sur Sepolia (Testnet)
-const UNISWAP_V2_ROUTER = "0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D"; 
-const WETH_ADDRESS = "0xfFf9976782d46CC05630D1f6eBAb18b2324d6B14"; 
-const TOKEN_ADDRESS = "0x1f9840a85d5aF5bf1D1762F925BDADdC4201F984"; // Jeton UNI sur Sepolia
+const { uniswapV2Router, weth, token } = config.addresses;
 
-// ABI du Routeur Uniswap (CORRIGÉ : la fonction getAmountsOut est bien là)
+// ABI du Routeur Uniswap
 const routerABI = [
     "function getAmountsOut(uint amountIn, address[] memory path) public view returns (uint[] memory amounts)",
     "function swapExactETHForTokens(uint amountOutMin, address[] calldata path, address to, uint deadline) external payable returns (uint[] memory amounts)",
     "function swapExactTokensForETH(uint amountIn, uint amountOutMin, address[] calldata path, address to, uint deadline) external returns (uint[] memory amounts)"
 ];
 
-// ABI standard ERC-20 (Pour lire son solde et autoriser la vente)
+// ABI standard ERC-20
 const erc20ABI = [
     "function approve(address spender, uint256 amount) external returns (bool)",
     "function balanceOf(address account) external view returns (uint256)"
 ];
 
-const uniswap = new ethers.Contract(UNISWAP_V2_ROUTER, routerABI, wallet);
-const tokenContract = new ethers.Contract(TOKEN_ADDRESS, erc20ABI, wallet);
+const uniswap = new ethers.Contract(uniswapV2Router, routerABI, wallet);
+const tokenContract = new ethers.Contract(token, erc20ABI, wallet);
 
 // --- FONCTION D'ACHAT SÉCURISÉE ---
-export async function executeRealTrade(amountEthToSpend) {
-    console.log(`\n⚙️ ACHAT : Préparation de la transaction (${amountEthToSpend} ETH)...`);
+export async function executeRealTrade() {
+    console.log(`\n⚙️ ACHAT : Analyse du portefeuille...`);
     try {
-        const path = [WETH_ADDRESS, TOKEN_ADDRESS];
-        const deadline = Math.floor(Date.now() / 1000) + 60 * 10; 
-        const amountInWei = ethers.parseEther(amountEthToSpend.toString());
+        const balance = await wallet.provider.getBalance(wallet.address);
+        
+        // On vérifie le gas price actuel
+        const feeData = await wallet.provider.getFeeData();
+        const gasPrice = feeData.gasPrice || ethers.parseUnits("30", "gwei"); 
+        
+        // Estimation large du coût de la transaction (approx 200,000 gas limit)
+        const estimatedGasCost = gasPrice * 200000n;
+        
+        console.log(`⛽ Frais de transaction estimés: ${ethers.formatEther(estimatedGasCost)} ETH`);
 
-        // 1. Interroger Uniswap pour savoir combien on va recevoir
+        if (balance <= estimatedGasCost) {
+            console.log("❌ Solde insuffisant pour couvrir les frais de Gas.");
+            return { success: false, reason: "Solde insuffisant pour le Gas" };
+        }
+
+        // Montant à investir = (Solde - Frais) * Pourcentage configuré
+        const availableBalance = balance - estimatedGasCost;
+        const pctBasisPoints = BigInt(Math.floor(config.tradePct * 100)); // ex: 0.10 * 100 = 10
+        const amountInWei = (availableBalance * pctBasisPoints) / 100n;
+
+        if (amountInWei <= 0n) {
+            console.log("❌ Montant d'achat calculé trop faible.");
+            return { success: false, reason: "Montant d'achat trop faible" };
+        }
+
+        console.log(`💵 Montant calculé pour l'achat: ${ethers.formatEther(amountInWei)} ETH (${config.tradePct * 100}% du solde disponible)`);
+
+        const path = [weth, token];
+        const deadline = Math.floor(Date.now() / 1000) + 60 * 10; 
+
         console.log("🔍 Estimation du prix sur Uniswap...");
         const amounts = await uniswap.getAmountsOut(amountInWei, path);
-        const expectedTokens = amounts[1]; // amounts[0] c'est l'ETH, amounts[1] c'est le Token
+        const expectedTokens = amounts[1];
         
-        // 2. Calculer le minimum acceptable (Tolérance de 2% de slippage)
-        const amountOutMin = (expectedTokens * 98n) / 100n;
+        // Slippage
+        const slippageMultiplier = 100n - BigInt(config.slippageTolerance);
+        const amountOutMin = (expectedTokens * slippageMultiplier) / 100n;
         
         console.log(`📊 Attente: ${ethers.formatUnits(expectedTokens, 18)} jetons.`);
-        console.log(`🛡️ Minimum accepté (Slippage 2%) : ${ethers.formatUnits(amountOutMin, 18)} jetons.`);
+        console.log(`🛡️ Minimum accepté (Slippage ${config.slippageTolerance}%) : ${ethers.formatUnits(amountOutMin, 18)} jetons.`);
 
-        // 3. Lancer la transaction avec la protection activée
         const tx = await uniswap.swapExactETHForTokens(
-            amountOutMin, // Le bouclier est actif !
+            amountOutMin, 
             path, 
             wallet.address, 
             deadline, 
@@ -53,8 +77,10 @@ export async function executeRealTrade(amountEthToSpend) {
         console.log(`⏳ Transaction d'achat envoyée ! Hash : ${tx.hash}`);
         await tx.wait();
         console.log(`✅ Achat confirmé !`);
+        return { success: true, txHash: tx.hash };
     } catch (error) {
-        console.error("❌ Échec de l'achat (Probablement bloqué par le Slippage) :", error.message);
+        console.error("❌ Échec de l'achat :", error.message);
+        return { success: false, reason: error.message };
     }
 }
 
@@ -66,22 +92,33 @@ export async function executeRealSell() {
         
         if (balance === 0n) {
             console.log("⚠️ Aucun token à vendre.");
-            return;
+            return { success: false, reason: "Aucun token à vendre" };
         }
-        console.log(`💰 Solde trouvé. Préparation de la revente...`);
+        console.log(`💰 Solde trouvé: ${ethers.formatUnits(balance, 18)}. Préparation de la revente...`);
 
         console.log("🔓 Autorisation d'Uniswap (Approve)...");
-        const approveTx = await tokenContract.approve(UNISWAP_V2_ROUTER, balance);
+        const approveTx = await tokenContract.approve(uniswapV2Router, balance);
         await approveTx.wait();
         console.log("✅ Autorisation validée.");
 
-        const path = [TOKEN_ADDRESS, WETH_ADDRESS];
+        const path = [token, weth];
         const deadline = Math.floor(Date.now() / 1000) + 60 * 10;
+
+        // Estimation pour slippage sur la vente
+        console.log("🔍 Estimation du prix de vente sur Uniswap...");
+        const amounts = await uniswap.getAmountsOut(balance, path);
+        const expectedEth = amounts[1];
+
+        const slippageMultiplier = 100n - BigInt(config.slippageTolerance);
+        const amountOutMin = (expectedEth * slippageMultiplier) / 100n;
+        
+        console.log(`📊 Attente: ${ethers.formatUnits(expectedEth, 18)} ETH.`);
+        console.log(`🛡️ Minimum accepté (Slippage ${config.slippageTolerance}%) : ${ethers.formatUnits(amountOutMin, 18)} ETH.`);
 
         console.log("🚀 Envoi de la transaction de vente...");
         const swapTx = await uniswap.swapExactTokensForETH(
             balance, 
-            0,       
+            amountOutMin,       
             path,
             wallet.address,
             deadline
@@ -90,8 +127,10 @@ export async function executeRealSell() {
         console.log(`⏳ Transaction de vente envoyée ! Hash : ${swapTx.hash}`);
         await swapTx.wait();
         console.log(`✅ Vente confirmée ! Les ETH sont de retour.`);
+        return { success: true, txHash: swapTx.hash };
 
     } catch (error) {
         console.error("❌ Échec de la vente :", error.message);
+        return { success: false, reason: error.message };
     }
 }
